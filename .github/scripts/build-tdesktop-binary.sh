@@ -1,29 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ci_retry() {
-	local attempts="${CI_RETRY_ATTEMPTS:-4}"
-	local delay="${CI_RETRY_DELAY_SECONDS:-20}"
-	local attempt=1
-	local status=0
-
-	while [ "$attempt" -le "$attempts" ]; do
-		echo "ci-retry: attempt $attempt/$attempts: $*"
-		if "$@"; then
-			return 0
-		fi
-		status=$?
-		if [ "$attempt" -eq "$attempts" ]; then
-			return "$status"
-		fi
-		sleep $((delay * attempt))
-		attempt=$((attempt + 1))
-	done
-
-	return "$status"
-}
-
-ci_retry dnf install -y ccache
+python_bin=/usr/bin/python3.11
+xml_check='import pyexpat, xml.etree.ElementTree as ET; assert ET.fromstring("<releases/>").tag == "releases"; print(pyexpat.EXPAT_VERSION)'
+if ! "$python_bin" -c "$xml_check"; then
+	"$python_bin" -m pip install --disable-pip-version-check uv==0.8.22
+	uv python install 3.11
+	python_bin="$(uv python find --managed-python 3.11)"
+	"$python_bin" -c "$xml_check"
+fi
+command -v ccache
 
 export PATH="/usr/lib64/ccache:$PATH"
 export CCACHE_DIR=/ccache
@@ -35,6 +21,6 @@ export CXX='ccache g++'
 /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
 	-D TDESKTOP_API_ID="${TDESKTOP_API_ID:?}" \
 	-D TDESKTOP_API_HASH="${TDESKTOP_API_HASH:?}" \
-	-D USE_CCACHE=ON
+	-DPython3_EXECUTABLE="$python_bin" -D USE_CCACHE=ON
 
 ccache -s

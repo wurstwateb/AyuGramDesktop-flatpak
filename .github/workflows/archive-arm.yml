@@ -86,53 +86,29 @@ jobs:
             path: Telegram/ThirdParty
             key: ${{ runner.os }}-tdeps-${{ hashFiles('Telegram/build/prepare/dependencies.txt') }}
 
-      - name: Restore Qt6 libraries cache
-        id: cache-qt6-restore
+      - name: Restore ARM64 build image
         uses: actions/cache/restore@v4
+        id: image
         with:
-          path: Libraries/qt6
-          key: ${{ runner.os }}-qt6-${{ env.UPSTREAM_TAG }}-${{ hashFiles('Telegram/build/prepare/linux.sh') }}
-          restore-keys: |
-            ${{ runner.os }}-qt6-${{ env.UPSTREAM_TAG }}-
-            ${{ runner.os }}-qt6-
+          path: ${{ runner.temp }}/ayu-image.tar.zst
+          key: ayu-image-v1-${{ runner.arch }}-${{ env.UPSTREAM_COMMIT }}-${{ hashFiles('.github/scripts/build-centos-env.sh') }}
 
-      - name: Inspect Qt6 cache (pre-prepare)
-        run: |
-          echo "Qt6 cache hit: ${{ steps.cache-qt6-restore.outputs.cache-hit }}"
-          if [ -d "Libraries/qt6" ]; then
-            echo "Qt6 size (pre):"
-            du -sh Libraries/qt6 || true
-            echo "Qt6 top-level dirs (pre):"
-            ls -1d Libraries/qt6/*/ | head -n 10 || true
-          else
-            echo "Libraries/qt6 not present (pre)"
-          fi
+      - name: Load cached libraries
+        if: steps.image.outputs.cache-hit == 'true'
+        run: zstd -dc "$RUNNER_TEMP/ayu-image.tar.zst" | docker load
 
       - name: Prepare libraries
-        run: DEBUG= LTO= JOBS=2 BUILDKIT_MAX_PARALLELISM=2 bash .github/scripts/build-centos-env.sh
-
-      - name: Inspect Qt6 cache (post-prepare)
+        if: steps.image.outputs.cache-hit != 'true'
         run: |
-          if [ -d "Libraries/qt6" ]; then
-            echo "Qt6 size (post):"
-            du -sh Libraries/qt6 || true
-            echo "Qt6 top-level dirs (post):"
-            ls -1d Libraries/qt6/*/ | head -n 10 || true
-          else
-            echo "Libraries/qt6 not present (post)"
-          fi
+          DEBUG= LTO= JOBS=2 BUILDKIT_MAX_PARALLELISM=2 bash .github/scripts/build-centos-env.sh
+          docker save tdesktop:centos_env | zstd -T2 -3 -o "$RUNNER_TEMP/ayu-image.tar.zst"
 
-      - name: Announce Qt6 cache save key
-        if: steps.cache-qt6-restore.outputs.cache-hit != 'true'
-        run: |
-          echo "Saving Qt6 cache with key: ${{ steps.cache-qt6-restore.outputs.cache-primary-key }}"
-
-      - name: Save Qt6 libraries cache
-        if: steps.cache-qt6-restore.outputs.cache-hit != 'true'
+      - name: Save ARM64 build image
+        if: steps.image.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: Libraries/qt6
-          key: ${{ steps.cache-qt6-restore.outputs.cache-primary-key }}
+          path: ${{ runner.temp }}/ayu-image.tar.zst
+          key: ${{ steps.image.outputs.cache-primary-key }}
 
       - name: Cache ccache data
         uses: actions/cache@v4
