@@ -34,6 +34,26 @@ docker buildx inspect --bootstrap
 DEBUG="${DEBUG-}" LTO="${LTO-}" JOBS="$jobs" poetry run gen_dockerfile > "$dockerfile_path"
 perl -0pi -e 's{\bgit clone\b}{git-retry clone}g; s{\bgit fetch\b}{git-retry fetch}g; s{curl -sSL}{curl --retry 5 --retry-delay 10 --connect-timeout 30 -fL -sS}g' "$dockerfile_path"
 sed -i 's/^git submodule update /git-retry submodule update /' "$dockerfile_path"
+if grep -q '^FROM rockylinux:8 AS builder$' "$dockerfile_path"; then
+	python3 - "$dockerfile_path" <<'PY'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+source = path.read_text()
+options = ["dnf", "-y", "--refresh", "--nobest"]
+for repo in ("BaseOS", "AppStream", "PowerTools"):
+    key = repo.lower()
+    options.extend([
+        f"--setopt={key}.mirrorlist=",
+        f"--setopt={key}.baseurl=https://dl.rockylinux.org/pub/rocky/8/{repo}/$(uname -m)/os/",
+    ])
+command = " ".join(options) + " install "
+if "dnf -y install cmake " not in source:
+    sys.exit("Rocky Linux dependency install step changed")
+path.write_text(source.replace("dnf -y install ", command))
+PY
+fi
 if [[ "$(uname -m)" == aarch64 ]] && grep -q '^FROM .* AS tlottie$' "$dockerfile_path"; then
 	sed -i '/^FROM .* AS tlottie$/,/^EOF$/s/x86_64-unknown-linux-gnu/aarch64-unknown-linux-gnu/g' "$dockerfile_path"
 	grep -Fq -- '--target aarch64-unknown-linux-gnu' "$dockerfile_path"
