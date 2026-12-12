@@ -33,7 +33,7 @@ docker buildx create \
 docker buildx inspect --bootstrap
 DEBUG="${DEBUG-}" LTO="${LTO-}" JOBS="$jobs" poetry run gen_dockerfile > "$dockerfile_path"
 perl -0pi -e 's{\bgit clone\b}{git-retry clone}g; s{\bgit fetch\b}{git-retry fetch}g; s{curl -sSL}{curl --retry 5 --retry-delay 10 --connect-timeout 30 -fL -sS}g' "$dockerfile_path"
-perl -0pi -e 's{git submodule update --init --recursive --depth=1([^\\\n]*) \\}{(git submodule sync --recursive; for attempt in 1 2 3; do git -c submodule.fetchJobs=1 submodule update --init --recursive --depth=1$1 && exit 0; sleep \$((attempt * 20)); done; git -c submodule.fetchJobs=1 submodule update --init --recursive$1) \\}g' "$dockerfile_path"
+sed -i 's/^git submodule update /git-retry submodule update /' "$dockerfile_path"
 if [[ "$(uname -m)" == aarch64 ]] && grep -q '^FROM .* AS tlottie$' "$dockerfile_path"; then
 	sed -i '/^FROM .* AS tlottie$/,/^EOF$/s/x86_64-unknown-linux-gnu/aarch64-unknown-linux-gnu/g' "$dockerfile_path"
 	grep -Fq -- '--target aarch64-unknown-linux-gnu' "$dockerfile_path"
@@ -87,6 +87,20 @@ awk -v snippet="$git_retry_snippet_path" '
 ' "$dockerfile_path" > "$patched_dockerfile_path"
 mv "$patched_dockerfile_path" "$dockerfile_path"
 awk '/^RUN cat .*git-retry/ { ready=1 } /^git-retry / && !ready { exit 1 } END { if (!ready) exit 1 }' "$dockerfile_path"
+python3 - "$dockerfile_path" <<'PY'
+import pathlib
+import re
+import subprocess
+import sys
+
+dockerfile = pathlib.Path(sys.argv[1]).read_text()
+blocks = re.findall(r"^RUN [^\n]*<<EOF\n(.*?)^EOF$", dockerfile, re.M | re.S)
+for number, block in enumerate(blocks, 1):
+    result = subprocess.run(["bash", "-n"], input=block, text=True)
+    if result.returncode:
+        sys.exit(f"Invalid Dockerfile RUN block {number}: {block.splitlines()[0]}")
+print(f"Checked {len(blocks)} Dockerfile RUN blocks")
+PY
 docker buildx build \
 	--builder "$builder_name" \
 	--load \
