@@ -480,11 +480,11 @@ index 2e76757..1108fa3 100644
  #include "data/data_folder.h"
  #include "data/data_forum.h"
  #include "data/data_forum_topic.h"
-@@ -3108,6 +3109,23 @@ void Widget::escape() {
+@@ -3108,6 +3109,24 @@ void Widget::escape() {
  }
  
  void Widget::submit() {
-+	if (searchInPeer() && !_searchState.inChat.sublist()) {
++	if (const auto peer = searchInPeer(); peer && (peer->isChat() || peer->isMegagroup())) {
 +		const auto filter = AyuSenderQuery::Parse(validateSearchQuery());
 +		if (filter.active) {
 +			const auto user = filter.id
@@ -495,6 +495,7 @@ index 2e76757..1108fa3 100644
 +				return;
 +			}
 +			auto copy = _searchState;
++			if (!copy.inChat && _openedForum) copy.inChat = Key(_openedForum->history());
 +			copy.fromPeer = user;
 +			copy.query = filter.text;
 +			applySearchState(std::move(copy));

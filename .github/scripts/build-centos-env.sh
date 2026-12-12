@@ -44,10 +44,11 @@ delay="${GIT_RETRY_DELAY_SECONDS:-20}"
 attempt=1
 status=0
 while [ "$attempt" -le "$attempts" ]; do
-	if git "$@"; then
+	git "$@"
+	status=$?
+	if [ "$status" -eq 0 ]; then
 		exit 0
 	fi
-	status=$?
 	if [ "$attempt" -eq "$attempts" ]; then
 		exit "$status"
 	fi
@@ -65,14 +66,17 @@ RUN git config --global advice.detachedHead false \
 EOF
 awk -v snippet="$git_retry_snippet_path" '
 	{ print }
-	$0 == "RUN adduser user" {
+	$0 == "ENV SOURCE_DATE_EPOCH=1" || $0 == "RUN adduser user" {
+		if (installed++) next
 		while ((getline line < snippet) > 0) {
 			print line
 		}
 		close(snippet)
 	}
+	END { if (!installed) exit 1 }
 ' "$dockerfile_path" > "$patched_dockerfile_path"
 mv "$patched_dockerfile_path" "$dockerfile_path"
+awk '/^RUN cat .*git-retry/ { ready=1 } /^git-retry / && !ready { exit 1 } END { if (!ready) exit 1 }' "$dockerfile_path"
 docker buildx build \
 	--builder "$builder_name" \
 	--load \

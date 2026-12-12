@@ -24,6 +24,7 @@ jobs:
       - name: Prepare pinned AyuGram with archive changes
         run: |
           test "$(uname -m)" = aarch64
+          python3 .github/scripts/test_archive.py
           cp -r .github "$RUNNER_TEMP/preview-ci"
           cp -r docs/assets/flatpak-files "$RUNNER_TEMP/preview-files"
           git fetch --depth=1 --no-recurse-submodules https://github.com/AyuGram/AyuGramDesktop.git refs/tags/v7.2.9
