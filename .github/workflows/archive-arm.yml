@@ -1,0 +1,188 @@
+name: AyuGram 7.2.9 ARM64 archive preview
+
+on:
+  push:
+    branches: [feature/arm64-archive]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    env:
+      APP_VERSION: 7.2.9
+      UPSTREAM_TAG: v7.2.9
+      UPSTREAM_COMMIT: d4b7546e77f93ac4c9bb53a3fcf7e9ffbbecf1b5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare pinned AyuGram with archive changes
+        run: |
+          test "$(uname -m)" = aarch64
+          cp -r .github "$RUNNER_TEMP/preview-ci"
+          cp -r docs/assets/flatpak-files "$RUNNER_TEMP/preview-files"
+          git fetch --depth=1 --no-recurse-submodules https://github.com/AyuGram/AyuGramDesktop.git refs/tags/v7.2.9
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$UPSTREAM_COMMIT"
+          git checkout --detach "$UPSTREAM_COMMIT"
+          cp -r "$RUNNER_TEMP/preview-ci/." .github/
+          mkdir -p docs/assets/flatpak-files
+          cp -r "$RUNNER_TEMP/preview-files/." docs/assets/flatpak-files/
+          git apply --check .github/archive.patch
+          git apply .github/archive.patch
+
+      - name: Verify build configuration
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: test -n "$API_ID" && test -n "$API_HASH"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache /usr/local/.ghcup /usr/lib/jvm /usr/share/swift /usr/local/share/powershell /usr/local/lib/node_modules || true; sudo swapoff -a || true; sudo rm -f /swapfile /mnt/swapfile || true; sudo apt-get clean || true
+          sudo docker system prune -af || true
+          df -h
+
+      - name: Check runner disk space
+        env:
+          MIN_FREE_GIB: 24
+          RUN_FSTRIM: 1
+        run: bash .github/scripts/check-runner-disk-space.sh
+
+      - name: Initialize submodules for upstream release
+        run: |
+          echo "Syncing and updating git submodules..."
+          git submodule sync --recursive
+          for attempt in 1 2 3; do
+            if git -c submodule.fetchJobs=1 submodule update --init --force --recursive --depth=1; then
+              exit 0
+            fi
+            git config submodule.Telegram/lib_ui.url https://github.com/desktop-app/lib_ui.git
+            sleep $((attempt * 20))
+          done
+          if ! git -c submodule.fetchJobs=1 submodule update --init --force --recursive --depth=1; then
+            git config submodule.Telegram/lib_ui.url https://github.com/desktop-app/lib_ui.git
+            git -c submodule.fetchJobs=1 submodule update --init --force --recursive
+          fi
+
+      - name: Install dependencies and Flatpak SDK
+        run: |
+          sudo apt-get update -y && bash .github/scripts/ci-retry.sh sudo apt-get install -y flatpak flatpak-builder python3-pip
+          bash .github/scripts/ci-retry.sh pipx install poetry
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          bash .github/scripts/ci-retry.sh flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          bash .github/scripts/ci-retry.sh flatpak install --user -y --noninteractive org.gnome.Sdk//50
+          bash .github/scripts/ci-retry.sh flatpak install --user -y --noninteractive org.gnome.Platform//50
+
+      - name: Cache TDesktop Dependencies
+        id: cache-tdesktop-deps
+        uses: actions/cache@v4
+        with:
+            path: Telegram/ThirdParty
+            key: ${{ runner.os }}-tdeps-${{ hashFiles('Telegram/build/prepare/dependencies.txt') }}
+
+      - name: Restore Qt6 libraries cache
+        id: cache-qt6-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: Libraries/qt6
+          key: ${{ runner.os }}-qt6-${{ env.UPSTREAM_TAG }}-${{ hashFiles('Telegram/build/prepare/linux.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-qt6-${{ env.UPSTREAM_TAG }}-
+            ${{ runner.os }}-qt6-
+
+      - name: Inspect Qt6 cache (pre-prepare)
+        run: |
+          echo "Qt6 cache hit: ${{ steps.cache-qt6-restore.outputs.cache-hit }}"
+          if [ -d "Libraries/qt6" ]; then
+            echo "Qt6 size (pre):"
+            du -sh Libraries/qt6 || true
+            echo "Qt6 top-level dirs (pre):"
+            ls -1d Libraries/qt6/*/ | head -n 10 || true
+          else
+            echo "Libraries/qt6 not present (pre)"
+          fi
+
+      - name: Prepare libraries
+        run: DEBUG= LTO= JOBS=2 BUILDKIT_MAX_PARALLELISM=2 bash .github/scripts/build-centos-env.sh
+
+      - name: Inspect Qt6 cache (post-prepare)
+        run: |
+          if [ -d "Libraries/qt6" ]; then
+            echo "Qt6 size (post):"
+            du -sh Libraries/qt6 || true
+            echo "Qt6 top-level dirs (post):"
+            ls -1d Libraries/qt6/*/ | head -n 10 || true
+          else
+            echo "Libraries/qt6 not present (post)"
+          fi
+
+      - name: Announce Qt6 cache save key
+        if: steps.cache-qt6-restore.outputs.cache-hit != 'true'
+        run: |
+          echo "Saving Qt6 cache with key: ${{ steps.cache-qt6-restore.outputs.cache-primary-key }}"
+
+      - name: Save Qt6 libraries cache
+        if: steps.cache-qt6-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Libraries/qt6
+          key: ${{ steps.cache-qt6-restore.outputs.cache-primary-key }}
+
+      - name: Cache ccache data
+        uses: actions/cache@v4
+        id: cache-ccache
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-ccache-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-
+
+      - name: Check runner disk space before binary build
+        env:
+          MIN_FREE_GIB: 24
+        run: bash .github/scripts/check-runner-disk-space.sh "$PWD/.ccache"
+
+      - name: Build AyuGram binary
+        env:
+          TDESKTOP_API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          TDESKTOP_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          mkdir -p .ccache
+          sudo chmod -R 777 .ccache
+
+          docker run --rm \
+            --cpus="3" \
+            -u root \
+            -e TDESKTOP_API_ID \
+            -e TDESKTOP_API_HASH \
+            -v "$PWD:/usr/src/tdesktop" \
+            -v "$PWD/.ccache:/ccache" \
+                        tdesktop:centos_env \
+            /bin/bash /usr/src/tdesktop/.github/scripts/build-tdesktop-binary.sh
+
+      - name: Prepare Flatpak build directory
+        run: |
+          mkdir -p ayugram-flatpak-build
+          cp out/Release/AyuGram ayugram-flatpak-build/
+          cp -r docs/assets/flatpak-files/* ayugram-flatpak-build/
+
+      - name: Check runner disk space before Flatpak build
+        env:
+          MIN_FREE_GIB: 12
+        run: bash .github/scripts/check-runner-disk-space.sh "$PWD/ayugram-flatpak-build"
+
+      - name: Build Flatpak package
+        working-directory: ./ayugram-flatpak-build
+        run: |
+          bash ../.github/scripts/build-flatpak-bundle.sh com.ayugram.desktop.yml ayugram-desktop-${{ env.APP_VERSION }}.flatpak com.ayugram.desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ayugram-7.2.9-aarch64
+          path: ayugram-flatpak-build/*.flatpak
+          if-no-files-found: error

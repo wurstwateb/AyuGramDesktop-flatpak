@@ -1,0 +1,506 @@
+diff --git a/Telegram/SourceFiles/ayu/data/archive.h b/Telegram/SourceFiles/ayu/data/archive.h
+new file mode 100644
+index 0000000..1628027
+--- /dev/null
++++ b/Telegram/SourceFiles/ayu/data/archive.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <QtCore/QString>
++#include <QtCore/QSettings>
++
++namespace AyuArchive {
++
++inline QString Key(qint64 account, qint64 chat) {
++	return QStringLiteral("%1/%2/").arg(account).arg(chat);
++}
++
++inline QSettings Settings() {
++	return QSettings(QStringLiteral("./tdata/archive.ini"), QSettings::IniFormat);
++}
++
++void Show(qint64 account, qint64 chat, int message, QString current);
++
++}
+diff --git a/Telegram/SourceFiles/ayu/data/archive_view.inc b/Telegram/SourceFiles/ayu/data/archive_view.inc
+new file mode 100644
+index 0000000..56377f6
+--- /dev/null
++++ b/Telegram/SourceFiles/ayu/data/archive_view.inc
+@@ -0,0 +1,193 @@
++#include "ayu/data/archive.h"
++
++#include <QtCore/QDateTime>
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++#include <QtCore/QSaveFile>
++#include <QtWidgets/QCheckBox>
++#include <QtWidgets/QComboBox>
++#include <QtWidgets/QDialog>
++#include <QtWidgets/QFileDialog>
++#include <QtWidgets/QLabel>
++#include <QtWidgets/QSpinBox>
++#include <QtWidgets/QLineEdit>
++#include <QtWidgets/QListWidget>
++#include <QtWidgets/QPushButton>
++#include <QtWidgets/QTextBrowser>
++#include <QtWidgets/QVBoxLayout>
++
++namespace AyuArchive {
++
++QString Diff(QString a, QString b) {
++	int start = 0, end = 0;
++	const auto size = std::min(a.size(), b.size());
++	while (start < size && a[start] == b[start]) ++start;
++	if (start && a[start-1].isHighSurrogate()) --start;
++	while (end < size - start && a[a.size()-1-end] == b[b.size()-1-end]) ++end;
++	if (end && a[a.size()-end].isLowSurrogate()) --end;
++	return a.left(start).toHtmlEscaped()
++		+ u"<del style='color:#e35656'>"_q
++		+ a.mid(start, a.size()-start-end).toHtmlEscaped()
++		+ u"</del> <ins style='color:#20ad79'>"_q
++		+ b.mid(start, b.size()-start-end).toHtmlEscaped()
++		+ u"</ins>"_q + b.right(end).toHtmlEscaped();
++}
++
++void Show(qint64 account, qint64 chat, int message, QString current) {
++	QDialog box;
++	box.setWindowTitle(u"Архив сообщений"_q);
++	box.resize(820, 620);
++	QVBoxLayout layout(&box);
++	QHBoxLayout filters;
++	layout.addLayout(&filters);
++	QComboBox kind;
++	kind.addItems({ u"Все события"_q, u"Удалённые"_q, u"Правки"_q, u"Моя корзина"_q });
++	QCheckBox all(u"Все чаты"_q);
++	all.setEnabled(!message);
++	QLineEdit search;
++	search.setPlaceholderText(u"Текст или from:123456789 текст"_q);
++	QPushButton find(u"Найти"_q);
++	filters.addWidget(&kind);
++	filters.addWidget(&all);
++	filters.addWidget(&search, 1);
++	filters.addWidget(&find);
++	QListWidget list;
++	QTextBrowser view;
++	layout.addWidget(&list, 3);
++	layout.addWidget(&view, 2);
++	QHBoxLayout actions;
++	layout.addLayout(&actions);
++	QPushButton previous(u"Назад"_q), next(u"Далее"_q), save(u"Экспорт страницы"_q);
++	QLabel status;
++	actions.addWidget(&previous);
++	actions.addWidget(&next);
++	actions.addWidget(&status, 1);
++	actions.addWidget(&save);
++	auto prefs = Settings();
++	const auto key = Key(account, chat);
++	QCheckBox enabled(u"Сохранять историю этого чата"_q);
++	QCheckBox media(u"Копировать доступные вложения при удалении"_q);
++	enabled.setChecked(!prefs.value(key + u"disabled"_q).toBool());
++	media.setChecked(prefs.value(key + u"media"_q).toBool());
++	layout.addWidget(&enabled);
++	layout.addWidget(&media);
++	QSpinBox quota;
++	quota.setRange(32, 16384);
++	quota.setPrefix(u"Лимит вложений чата: "_q);
++	quota.setSuffix(u" МиБ • старые копии удаляются первыми"_q);
++	quota.setValue(prefs.value(key + u"limit"_q, 512).toInt());
++	layout.addWidget(&quota);
++	QLineEdit note;
++	const auto noteKey = key + u"note/"_q + QString::number(message);
++	if (message) {
++		note.setPlaceholderText(u"Личная заметка к сообщению • сохраняется при закрытии"_q);
++		note.setText(prefs.value(noteKey).toString());
++		layout.addWidget(&note);
++	}
++	QJsonArray rows;
++	int offset = 0;
++	const auto refresh = [&] {
++		list.clear();
++		rows = QJsonArray();
++		const auto filter = AyuSenderQuery::Parse(search.text().trimmed());
++		sqlite3 *db = nullptr;
++		if (sqlite3_open_v2("./tdata/ayudata.db", &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
++			sqlite3_close(db);
++			status.setText(u"Нет доступа к архиву"_q);
++			return;
++		}
++		const auto sql = R"SQL(
++			WITH events AS (
++				SELECT 1 AS kind, fakeId, dialogId, messageId, fromId, entityCreateDate, text, mediaPath
++				FROM DeletedMessage WHERE userId=?1
++				UNION ALL
++				SELECT 2, fakeId, dialogId, messageId, fromId, entityCreateDate, text, mediaPath
++				FROM EditedMessage WHERE userId=?1
++			)
++			SELECT kind, dialogId, messageId, fromId, entityCreateDate, text, mediaPath
++			FROM events WHERE (?2=0 OR dialogId=?2) AND (?3=0 OR messageId=?3)
++			AND (?4=0 OR fromId=?4) AND instr(lower(coalesce(text,'')), lower(?5))>0
++			AND (?6=0 OR kind=?6 OR (?6=3 AND kind=1 AND fromId=?1))
++			ORDER BY entityCreateDate DESC, kind ASC, fakeId DESC LIMIT 101 OFFSET ?7
++		)SQL";
++		sqlite3_stmt *stmt = nullptr;
++		if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
++			status.setText(QString::fromUtf8(sqlite3_errmsg(db)));
++			sqlite3_close(db);
++			return;
++		}
++		sqlite3_bind_int64(stmt, 1, account);
++		sqlite3_bind_int64(stmt, 2, all.isChecked() ? 0 : chat);
++		sqlite3_bind_int(stmt, 3, message);
++		sqlite3_bind_int64(stmt, 4, filter.active && !filter.id ? -1LL : qint64(filter.id));
++		sqlite3_bind_text(stmt, 5, filter.text.toUtf8().constData(), -1, SQLITE_TRANSIENT);
++		sqlite3_bind_int(stmt, 6, kind.currentIndex());
++		sqlite3_bind_int(stmt, 7, offset);
++		int result = SQLITE_DONE;
++		while ((result = sqlite3_step(stmt)) == SQLITE_ROW && rows.size() < 100) {
++			const auto field = [&](int i) {
++				return QString::fromUtf8(reinterpret_cast<const char*>(sqlite3_column_text(stmt, i)));
++			};
++			const auto type = sqlite3_column_int(stmt, 0) == 1 ? u"Удалено"_q : u"До правки"_q;
++			const auto when = QDateTime::fromSecsSinceEpoch(sqlite3_column_int64(stmt, 4)).toString(Qt::ISODate);
++			const auto title = type + u" · "_q + when + u" · чат "_q + field(1) + u" · от "_q + field(3);
++			list.addItem(title + u"   "_q + field(5).left(90).simplified());
++			rows.append(QJsonObject{
++				{ u"event"_q, type }, { u"chat"_q, field(1) }, { u"id"_q, field(2) },
++				{ u"sender"_q, field(3) }, { u"time"_q, when }, { u"text"_q, field(5) },
++				{ u"media"_q, field(6) == u"/"_q ? QString() : field(6) }
++			});
++		}
++		next.setEnabled(result == SQLITE_ROW);
++		previous.setEnabled(offset > 0);
++		status.setText(result != SQLITE_ROW && result != SQLITE_DONE
++			? QString::fromUtf8(sqlite3_errmsg(db))
++			: u"Страница %1 · записей %2"_q.arg(offset/100+1).arg(rows.size()));
++		sqlite3_finalize(stmt);
++		sqlite3_close(db);
++		view.setPlainText(current);
++		if (!rows.isEmpty()) list.setCurrentRow(0);
++	};
++	QObject::connect(&list, &QListWidget::currentRowChanged, &box, [&](int i) {
++		if (i < 0 || i >= rows.size()) return;
++		const auto row = rows.at(i).toObject();
++		const auto text = row.value(u"text"_q).toString();
++		auto html = text.toHtmlEscaped();
++		if (message && row.value(u"event"_q).toString() == u"До правки"_q) {
++			html += u"<hr>Сравнение с текущей версией<br>"_q + Diff(text, current);
++		}
++		const auto file = row.value(u"media"_q).toString();
++		if (!file.isEmpty()) html += u"<hr>"_q + file.toHtmlEscaped();
++		view.setHtml(html.replace(u"\n"_q, u"<br>"_q));
++	});
++	const auto reset = [&] { offset = 0; refresh(); };
++	QObject::connect(&find, &QPushButton::clicked, &box, reset);
++	QObject::connect(&search, &QLineEdit::returnPressed, &box, reset);
++	QObject::connect(&kind, &QComboBox::currentIndexChanged, &box, reset);
++	QObject::connect(&all, &QCheckBox::toggled, &box, reset);
++	QObject::connect(&next, &QPushButton::clicked, &box, [&] { offset += 100; refresh(); });
++	QObject::connect(&previous, &QPushButton::clicked, &box, [&] { offset -= 100; refresh(); });
++	QObject::connect(&save, &QPushButton::clicked, &box, [&] {
++		const auto path = QFileDialog::getSaveFileName(&box, u"Экспорт"_q, u"archive.json"_q,
++			u"JSON (*.json);;HTML (*.html)"_q);
++		if (path.isEmpty()) return;
++		auto data = QJsonDocument(rows).toJson();
++		if (path.endsWith(u".html"_q, Qt::CaseInsensitive)) {
++			data = (u"<meta charset=utf-8><pre>"_q + QString::fromUtf8(data).toHtmlEscaped() + u"</pre>"_q).toUtf8();
++		}
++		QSaveFile out(path);
++		if (!out.open(QIODevice::WriteOnly) || out.write(data) != data.size() || !out.commit()) {
++			status.setText(out.errorString());
++		}
++	});
++	refresh();
++	box.exec();
++	QObject::disconnect(&list, nullptr, &box, nullptr);
++	prefs.setValue(key + u"limit"_q, quota.value());
++	prefs.setValue(key + u"disabled"_q, !enabled.isChecked());
++	prefs.setValue(key + u"media"_q, media.isChecked());
++	if (message) prefs.setValue(noteKey, note.text());
++}
++
++}
+diff --git a/Telegram/SourceFiles/ayu/data/ayu_database.cpp b/Telegram/SourceFiles/ayu/data/ayu_database.cpp
+index e0df1b2..d3d86e1 100644
+--- a/Telegram/SourceFiles/ayu/data/ayu_database.cpp
++++ b/Telegram/SourceFiles/ayu/data/ayu_database.cpp
+@@ -11,6 +11,7 @@
+ #include "base/unixtime.h"
+ 
+ #include <mutex>
++#include "ayu/data/sender_query.h"
+ 
+ using namespace sqlite_orm;
+ 
+@@ -325,11 +326,16 @@ void addDeletedMessage(const DeletedMessage &message) {
+ std::vector<DeletedMessage> getDeletedMessages(ID userId, ID dialogId, ID topicId, ID minId, ID maxId, int totalLimit, const std::string &searchQuery) {
+ 	std::lock_guard lock(databaseMutex);
+ 	try {
+-		if (searchQuery.empty()) {
++		const auto filter = AyuSenderQuery::Parse(QString::fromStdString(searchQuery));
++		if (filter.active && !filter.id) return {};
++		const ID sender = filter.id;
++		const auto query = filter.text.toStdString();
++		if (query.empty()) {
+ 			return storage.get_all<DeletedMessage>(
+ 				where(
+ 					column<DeletedMessage>(&DeletedMessage::userId) == userId and
+ 					column<DeletedMessage>(&DeletedMessage::dialogId) == dialogId and
++					(column<DeletedMessage>(&DeletedMessage::fromId) == sender or sender == 0) and
+ 					(column<DeletedMessage>(&DeletedMessage::topicId) == topicId or topicId == 0) and
+ 					(column<DeletedMessage>(&DeletedMessage::messageId) > minId or minId == 0) and
+ 					(column<DeletedMessage>(&DeletedMessage::messageId) < maxId or maxId == 0)
+@@ -340,8 +346,8 @@ std::vector<DeletedMessage> getDeletedMessages(ID userId, ID dialogId, ID topicI
+ 		}
+ 
+ 		std::string escaped;
+-		escaped.reserve(searchQuery.size());
+-		for (const auto c : searchQuery) {
++		escaped.reserve(query.size());
++		for (const auto c : query) {
+ 			if (c == '%' || c == '_' || c == '\\') {
+ 				escaped += '\\';
+ 			}
+@@ -352,6 +358,7 @@ std::vector<DeletedMessage> getDeletedMessages(ID userId, ID dialogId, ID topicI
+ 			where(
+ 				column<DeletedMessage>(&DeletedMessage::userId) == userId and
+ 				column<DeletedMessage>(&DeletedMessage::dialogId) == dialogId and
++				(column<DeletedMessage>(&DeletedMessage::fromId) == sender or sender == 0) and
+ 				(column<DeletedMessage>(&DeletedMessage::topicId) == topicId or topicId == 0) and
+ 				(column<DeletedMessage>(&DeletedMessage::messageId) > minId or minId == 0) and
+ 				(column<DeletedMessage>(&DeletedMessage::messageId) < maxId or maxId == 0) and
+@@ -628,3 +635,5 @@ bool hasPerDialogFilters() {
+ }
+ 
+ }
++
++#include "ayu/data/archive_view.inc"
+diff --git a/Telegram/SourceFiles/ayu/data/messages_storage.cpp b/Telegram/SourceFiles/ayu/data/messages_storage.cpp
+index 8a658cd..a1ede21 100644
+--- a/Telegram/SourceFiles/ayu/data/messages_storage.cpp
++++ b/Telegram/SourceFiles/ayu/data/messages_storage.cpp
+@@ -16,6 +16,15 @@
+ #include "history/history_item.h"
+ #include "history/history_item_components.h"
+ #include "main/main_session.h"
++#include "ayu/data/archive.h"
++#include "data/data_document.h"
++#include "data/data_document_media.h"
++#include "data/data_photo.h"
++#include "data/data_photo_media.h"
++#include "ui/image/image.h"
++#include <QtCore/QDir>
++#include <QtCore/QSaveFile>
++#include <QtCore/QUuid>
+ 
+ namespace AyuMessages {
+ 
+@@ -84,11 +93,63 @@ void map(not_null<HistoryItem*> item, AyuMessageBase &message) {
+ 	// message.mimeType
+ }
+ 
++bool ArchiveEnabled(const AyuMessageBase &message) {
++	return !AyuArchive::Settings().value(
++		AyuArchive::Key(message.userId, message.dialogId) + u"disabled"_q).toBool();
++}
++
++void SaveAttachment(not_null<HistoryItem*> item, DeletedMessage &message) {
++	const auto media = item->media();
++	if (!media || item->mediaDestroyAt()) return;
++	const auto key = AyuArchive::Key(message.userId, message.dialogId);
++	auto settings = AyuArchive::Settings();
++	if (!settings.value(key + u"media"_q).toBool()) return;
++	const auto limit = qint64(std::clamp(settings.value(key + u"limit"_q, 512).toInt(), 32, 16384)) * 1048576;
++	const auto photo = media->photo();
++	const auto doc = media->document();
++	if (!photo && !doc) return;
++	const auto folder = u"./tdata/archive/"_q + key;
++	if (!QDir().mkpath(folder)) return;
++	const auto name = QUuid::createUuid().toString(QUuid::WithoutBraces);
++	const auto path = folder + name + (photo ? u".jpg"_q : u".bin"_q);
++	QSaveFile output(path);
++	if (!output.open(QIODevice::WriteOnly)) return;
++	if (photo) {
++		const auto active = photo->activeMediaView();
++		const auto image = active ? active->image(Data::PhotoSize::Large) : nullptr;
++		if (!image || !image->original().save(&output, "JPEG", 95)) return;
++	} else {
++		const auto active = doc->activeMediaView();
++		const auto data = active ? active->bytes() : QByteArray();
++		if (!data.isEmpty()) {
++			if (data.size() > limit || output.write(data) != data.size()) return;
++		} else {
++			QFile input(doc->filepath(true));
++			if (!input.open(QIODevice::ReadOnly) || input.size() > limit) return;
++			while (!input.atEnd()) {
++				const auto chunk = input.read(262144);
++				if (chunk.isEmpty() || output.pos() + chunk.size() > limit
++					|| output.write(chunk) != chunk.size()) return;
++			}
++		}
++	}
++	if (output.pos() <= 0 || output.pos() > limit || !output.commit()) return;
++	message.mediaPath = QFileInfo(path).absoluteFilePath().toStdString();
++	auto used = QFileInfo(path).size();
++	const auto files = QDir(folder).entryInfoList({ u"*.jpg"_q, u"*.bin"_q },
++		QDir::Files | QDir::NoSymLinks, QDir::Time);
++	for (const auto &file : files) {
++		if (file.fileName() == QFileInfo(path).fileName()) continue;
++		used += file.size();
++		if (used > limit) QFile::remove(file.absoluteFilePath());
++	}
++}
++
+ void addEditedMessage(not_null<HistoryItem *> item) {
+-	EditedMessage message;
++	EditedMessage message{};
+ 	map(item, message);
+ 
+-	if (message.text.empty()) {
++	if (!ArchiveEnabled(message) || message.text.empty()) {
+ 		return;
+ 	}
+ 
+@@ -112,9 +173,14 @@ bool hasRevisions(not_null<HistoryItem*> item) {
+ }
+ 
+ void addDeletedMessage(not_null<HistoryItem*> item) {
+-	DeletedMessage message;
++	DeletedMessage message{};
+ 	map(item, message);
+ 
++	if (!ArchiveEnabled(message)) return;
++	SaveAttachment(item, message);
++	if (message.text.empty() && item->media()) {
++		message.text = message.mediaPath == "/" ? "[Media unavailable]" : "[Media]";
++	}
+ 	if (message.text.empty()) {
+ 		return;
+ 	}
+diff --git a/Telegram/SourceFiles/ayu/data/sender_query.h b/Telegram/SourceFiles/ayu/data/sender_query.h
+new file mode 100644
+index 0000000..f962ecb
+--- /dev/null
++++ b/Telegram/SourceFiles/ayu/data/sender_query.h
+@@ -0,0 +1,23 @@
++#pragma once
++
++#include <QtCore/QRegularExpression>
++
++namespace AyuSenderQuery {
++
++struct Filter {
++	bool active;
++	quint64 id;
++	QString text;
++};
++
++inline Filter Parse(const QString &query) {
++	static const QRegularExpression prefix(
++		QStringLiteral("^from:([0-9]+)(?:\\s+(.*))?$"),
++		QRegularExpression::CaseInsensitiveOption);
++	const auto match = prefix.match(query.trimmed());
++	if (!match.hasMatch()) return { false, 0, query };
++	const auto id = match.captured(1).toULongLong();
++	return { true, id <= 0xffffffffffffULL ? id : 0, match.captured(2) };
++}
++
++}
+diff --git a/Telegram/SourceFiles/ayu/ui/context_menu/context_menu.cpp b/Telegram/SourceFiles/ayu/ui/context_menu/context_menu.cpp
+index cd3747c..4fcc51f 100644
+--- a/Telegram/SourceFiles/ayu/ui/context_menu/context_menu.cpp
++++ b/Telegram/SourceFiles/ayu/ui/context_menu/context_menu.cpp
+@@ -37,6 +37,7 @@
+ #include "history/view/history_view_context_menu.h"
+ #include "history/view/history_view_element.h"
+ #include "main/main_session.h"
++#include "ayu/data/archive.h"
+ #include "main/session/send_as_peers.h"
+ #include "styles/style_ayu_icons.h"
+ #include "styles/style_layers.h"
+@@ -260,7 +261,7 @@ void AddAyuGramActions(PeerData *peerData,
+ 	const auto showFilters = settings.filtersEnabled()
+ 		&& (!user || user->isBot());
+ 	const auto saveDeletedMessages = settings.saveDeletedMessages();
+-	if (!showFilters && !saveDeletedMessages) {
++	if (!showFilters && !saveDeletedMessages && !settings.saveMessagesHistory()) {
+ 		return;
+ 	}
+ 
+@@ -273,6 +274,10 @@ void AddAyuGramActions(PeerData *peerData,
+ 		.icon = &st::menuIconGroupReactions,
+ 		.fillSubmenu = [=](not_null<Ui::PopupMenu*> menu) {
+ 			const auto addAction = Ui::Menu::CreateAddActionCallback(menu);
++			addAction(u"Архив сообщений"_q, [=] {
++				AyuArchive::Show(sessionController->session().userId().bare,
++					getDialogIdFromPeer(peerData), 0, QString());
++			}, &st::menuIconArchive);
+ 			if (showFilters) {
+ 				addAction(
+ 					tr::ayu_ViewFiltersMenuText(tr::now),
+@@ -487,6 +492,15 @@ void AddDeleteOwnMessagesAction(PeerData *peerData,
+ }
+ 
+ void AddHistoryAction(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
++	if (item->isHistoryEntry() && !item->isLocal()) {
++		const auto account = item->history()->session().userId().bare;
++		const auto dialog = getDialogIdFromPeer(item->history()->peer);
++		const auto msg = item->id.bare;
++		const auto text = item->originalText().text;
++		menu->addAction(u"Архив и заметка"_q, [=] {
++			AyuArchive::Show(account, dialog, msg, text);
++		}, &st::menuIconArchive);
++	}
+ 	if (item->hideEditedBadge()) {
+ 		return;
+ 	}
+diff --git a/Telegram/SourceFiles/data/data_session.cpp b/Telegram/SourceFiles/data/data_session.cpp
+index 0ad8f1f..7f16ae5 100644
+--- a/Telegram/SourceFiles/data/data_session.cpp
++++ b/Telegram/SourceFiles/data/data_session.cpp
+@@ -3101,7 +3101,7 @@ void Session::updateEditedMessage(const MTPMessage &data) {
+ 		goto proceed;
+ 	}
+ 	edit = HistoryMessageEdition(_session, data.c_message());
+-	if (settings.saveMessagesHistory() && !existing->isLocal() && !existing->author()->isSelf() && !edit.isEditHide) {
++	if (settings.saveMessagesHistory() && !existing->isLocal() && !edit.isEditHide) {
+ 		const auto &msg = existing->originalText();
+ 		const auto unchanged = edit.richPage
+ 			? (Iv::FlattenRichPageSummary(edit.richPage) == msg)
+diff --git a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+index 2e76757..1108fa3 100644
+--- a/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_widget.cpp
+@@ -81,6 +81,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_chat.h"
+ #include "data/stickers/data_custom_emoji.h"
+ #include "data/data_user.h"
++#include "ayu/data/sender_query.h"
+ #include "data/data_folder.h"
+ #include "data/data_forum.h"
+ #include "data/data_forum_topic.h"
+@@ -3108,6 +3109,23 @@ void Widget::escape() {
+ }
+ 
+ void Widget::submit() {
++	if (searchInPeer() && !_searchState.inChat.sublist()) {
++		const auto filter = AyuSenderQuery::Parse(validateSearchQuery());
++		if (filter.active) {
++			const auto user = filter.id
++				? session().data().userLoaded(UserId(filter.id))
++				: nullptr;
++			if (!user) {
++				controller()->showToast(u"Проверьте ID. Пользователь должен быть известен клиенту."_q);
++				return;
++			}
++			auto copy = _searchState;
++			copy.fromPeer = user;
++			copy.query = filter.text;
++			applySearchState(std::move(copy));
++			return;
++		}
++	}
+ 	if (_suggestions) {
+ 		_suggestions->chooseRow();
+ 		return;
