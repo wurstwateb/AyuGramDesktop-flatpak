@@ -34,7 +34,12 @@ docker buildx inspect --bootstrap
 DEBUG="${DEBUG-}" LTO="${LTO-}" JOBS="$jobs" poetry run gen_dockerfile > "$dockerfile_path"
 perl -0pi -e 's{\bgit clone\b}{git-retry clone}g; s{\bgit fetch\b}{git-retry fetch}g; s{curl -sSL}{curl --retry 5 --retry-delay 10 --connect-timeout 30 -fL -sS}g' "$dockerfile_path"
 perl -0pi -e 's{git submodule update --init --recursive --depth=1([^\\\n]*) \\}{(git submodule sync --recursive; for attempt in 1 2 3; do git -c submodule.fetchJobs=1 submodule update --init --recursive --depth=1$1 && exit 0; sleep \$((attempt * 20)); done; git -c submodule.fetchJobs=1 submodule update --init --recursive$1) \\}g' "$dockerfile_path"
-perl -0pi -e 's{&& cd rnnoise}{&& cd rnnoise && sed -i "s|#include .os_support.h.|#define OPUS_CLEAR(dst,n) __builtin_memset(dst,0,(n)*sizeof(*(dst)))|" src/vec_neon.h}g' "$dockerfile_path"
+rnnoise_fix='sed -i -e "s|os_support[.]h|common.h|g" -e "s|OPUS_CLEAR|RNN_CLEAR|g" src/vec_neon.h && grep -q "RNN_CLEAR(" src/vec_neon.h && grep -q "define RNN_CLEAR" src/common.h'
+RNNOISE_FIX="$rnnoise_fix" perl -0pi -e '
+    s{^cd rnnoise$}{cd rnnoise\n$ENV{RNNOISE_FIX}}m
+        or s{&& cd rnnoise &&}{&& cd rnnoise && $ENV{RNNOISE_FIX} &&}
+        or die "Cannot locate RNNoise build step\n";
+' "$dockerfile_path"
 cat > "$git_retry_snippet_path" <<'EOF'
 RUN cat <<'SCRIPT' > /usr/local/bin/git-retry && chmod +x /usr/local/bin/git-retry
 #!/usr/bin/env bash
